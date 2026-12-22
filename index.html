@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jungle Tag VR — Backrooms</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#17170e;font-family:system-ui;color:white}
+#game{position:fixed;inset:0}canvas{display:block}
+#gate{position:fixed;inset:0;display:grid;place-items:center;background:linear-gradient(#17170aaa,#17170bee);z-index:5;text-align:center}
+.panel{max-width:490px;margin:18px;padding:26px;background:#292817ef;border:1px solid #d9d28b66;border-radius:22px}
+h1{font-size:32px;margin:0 0 8px}p{line-height:1.5;color:#e8e5c9}
+button{border:0;border-radius:14px;padding:14px 22px;background:#e6d98b;color:#292817;font-weight:900;font-size:16px}
+#status{position:fixed;top:12px;left:12px;padding:9px 12px;border-radius:12px;background:#17170dcc;font-size:13px;pointer-events:none}
+#notice{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);padding:8px 12px;border-radius:10px;background:#17170dcc;font-size:12px;text-align:center;pointer-events:none;max-width:90%}
+</style>
+</head>
+<body>
+<div id="game"></div><div id="status">BACKROOMS · VR</div>
+<div id="notice">VR headset and two tracked controllers required</div>
+<div id="gate"><div class="panel"><h1>JUNGLE TAG: BACKROOMS</h1>
+<p>Your uploaded Backrooms map is now the game level. Explore its yellow corridors in first-person VR using the left controller joystick.</p>
+<p><b>Requires:</b> a WebXR-compatible headset and two motion controllers. Intended for Meta Quest Browser.</p>
+<p>No keyboard, touchscreen, or non-VR movement controls.</p>
+<button id="enter">CHECK VR SUPPORT</button></div></div>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+const root=document.querySelector('#game'),gate=document.querySelector('#gate'),notice=document.querySelector('#notice');
+const scene=new THREE.Scene();scene.background=new THREE.Color(0xaaa477);scene.fog=new THREE.Fog(0xaaa477,18,65);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.1,150);camera.position.set(0,1.6,0);
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;renderer.shadowMap.enabled=true;root.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xfff5cf,0x403b20,1.45));
+const ceilingLight=new THREE.PointLight(0xffedb1,1.7,22);ceilingLight.position.set(0,2.5,0);scene.add(ceilingLight);
+const world=new THREE.Group();scene.add(world);
+let mapRoot=null, mapMeshes=[], mapReady=false; const mapBounds=new THREE.Box3();
+const loader=new GLTFLoader();
+loader.load('./backrooms_map.glb',g=>{
+ mapRoot=g.scene;mapRoot.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true; if(o.material){const mats=Array.isArray(o.material)?o.material:[o.material]; for(const m of mats)m.side=THREE.DoubleSide;} mapMeshes.push(o);}});
+ // Preserve the supplied map geometry and its original scale/orientation.
+ world.add(mapRoot);mapRoot.updateMatrixWorld(true);
+ const box=new THREE.Box3().setFromObject(mapRoot);
+ // Align the supplied level's lowest point with the VR floor.
+ mapRoot.position.y -= box.min.y; mapRoot.updateMatrixWorld(true);
+ const alignedBox=new THREE.Box3().setFromObject(mapRoot); const center=alignedBox.getCenter(new THREE.Vector3());
+ mapBounds.copy(alignedBox);
+ // Start near the map centre; keep the headset at normal standing height.
+ world.position.set(-center.x,0,-center.z); mapReady=true;
+ notice.textContent='Map loaded · Put on your headset and enter VR';
+},undefined,e=>{console.error(e);notice.textContent='Could not load backrooms_map.glb. Keep it beside index.html.';});
+const playerGroup=new THREE.Group();world.add(playerGroup);
+loader.load('./player.glb',g=>{
+ const model=g.scene;const b=new THREE.Box3().setFromObject(model),size=b.getSize(new THREE.Vector3());
+ model.scale.setScalar(1.65/Math.max(size.y,size.x,size.z));const bb=new THREE.Box3().setFromObject(model);model.position.y-=bb.min.y;
+ model.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;}});playerGroup.add(model);
+},undefined,e=>console.warn('Player model could not load',e));
+
+const raycaster=new THREE.Raycaster();
+const FLOOR_LIFT=1.00;
+let offset=new THREE.Vector3(0,0,0),lastTime=0,walkPhase=0;
+const _bodyProbe=new THREE.Vector3();
+const _head=new THREE.Vector3();
+const _forward=new THREE.Vector3(),_right=new THREE.Vector3(),_move=new THREE.Vector3();
+function getLeftStick(){
+ const session=renderer.xr.getSession();
+ if(!session)return {x:0,y:0};
+ for(const source of session.inputSources){
+  if(source.handedness==='left'&&source.gamepad){
+   const a=source.gamepad.axes;
+   // Quest controllers commonly expose the thumbstick at axes 2/3;
+   // fall back to 0/1 on implementations with only two axes.
+   const x=a.length>=4?a[2]:a[0];
+   const y=a.length>=4?a[3]:a[1];
+   return {x:x||0,y:y||0};
+  }
+ }
+ return {x:0,y:0};
+}
+function resolvePlayerCollision(displacement){
+ const distance=displacement.length();
+ if(distance<1e-5)return displacement;
+ const dir=displacement.clone().normalize();
+ camera.getWorldPosition(_head);
+ let allowed=distance;
+ for(const yOffset of [-1.15,-.85,-.55,-.25,.05]){
+  _bodyProbe.set(_head.x,_head.y+yOffset,_head.z);
+  raycaster.set(_bodyProbe,dir);raycaster.near=0;raycaster.far=distance+.30;
+  const hits=raycaster.intersectObjects(mapMeshes,true);
+  if(hits.length)allowed=Math.min(allowed,Math.max(0,hits[0].distance-.30));
+ }
+ return dir.multiplyScalar(allowed);
+}
+// Quiet electrical ambience: a soft mains hum plus faint filtered static.
+let ambienceStarted=false;
+function startElectricalAmbience(){
+ if(ambienceStarted)return;
+ const AudioCtx=window.AudioContext||window.webkitAudioContext;
+ if(!AudioCtx)return;
+ try{
+  const ctx=new AudioCtx();ctx.resume();
+  const master=ctx.createGain();master.gain.value=.22;master.connect(ctx.destination);
+  const hum=ctx.createOscillator(),humGain=ctx.createGain();
+  hum.type='sine';hum.frequency.value=60;humGain.gain.value=.012;
+  hum.connect(humGain);humGain.connect(master);hum.start();
+  const buffer=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate);
+  const data=buffer.getChannelData(0);
+  for(let i=0;i<data.length;i++)data[i]=(Math.random()*2-1)*.35;
+  const noise=ctx.createBufferSource(),filter=ctx.createBiquadFilter(),noiseGain=ctx.createGain();
+  noise.buffer=buffer;noise.loop=true;filter.type='bandpass';filter.frequency.value=1150;filter.Q.value=.7;
+  noiseGain.gain.value=.006;noise.connect(filter);filter.connect(noiseGain);noiseGain.connect(master);noise.start();
+  ambienceStarted=true;
+ }catch(e){console.warn('Ambient audio unavailable',e);}
+}
+renderer.setAnimationLoop(time=>{
+ const dt=lastTime?(time-lastTime)/1000:0;lastTime=time;
+ const step=Math.min(dt,.04);
+ let movingAmount=0;
+ if(renderer.xr.isPresenting&&mapReady){
+  const stick=getLeftStick();
+  const sx=Math.abs(stick.x)<.16?0:stick.x;
+  const sy=Math.abs(stick.y)<.16?0:stick.y;
+  _forward.set(0,0,-1);
+  camera.getWorldDirection(_forward);_forward.y=0;
+  if(_forward.lengthSq()<.0001)_forward.set(0,0,-1);
+  _forward.normalize();
+  _right.crossVectors(_forward,new THREE.Vector3(0,1,0)).normalize();
+  _move.set(0,0,0).addScaledVector(_right,sx).addScaledVector(_forward,-sy);
+  movingAmount=Math.min(1,_move.length());
+  if(movingAmount>0){
+   _move.normalize().multiplyScalar(2.35*movingAmount*step);
+   offset.add(resolvePlayerCollision(_move));
+  }
+  // Uneven, gentle head bob: a main step rhythm plus a smaller second
+  // harmonic makes the motion less like a perfectly even elevator.
+  if(movingAmount>.05)walkPhase+=step*(7.2+movingAmount*2.0);
+  const bob=movingAmount>.05?(Math.sin(walkPhase)*.028+Math.sin(walkPhase*2.0+.65)*.009):0;
+  world.position.set(-offset.x,FLOOR_LIFT+bob,-offset.z);
+  playerGroup.position.set(offset.x,-1.5,offset.z-.35);
+ }
+ renderer.render(scene,camera);
+});
+const vrButton=VRButton.createButton(renderer);vrButton.id='vr-button';vrButton.style.display='none';document.body.appendChild(vrButton);
+document.querySelector('#enter').onclick=async()=>{startElectricalAmbience();
+ if(!navigator.xr){notice.textContent='WebXR unavailable. Open this HTTPS page in Meta Quest Browser while wearing a supported headset.';return;}
+ try{const ok=await navigator.xr.isSessionSupported('immersive-vr');if(ok){if(!mapReady){notice.textContent='Loading your Backrooms map…';return;}gate.style.display='none';vrButton.click();notice.textContent='VR active · Push your hands against the floor and walls to move.';}else notice.textContent='This browser/device does not support immersive VR.';}
+ catch(e){notice.textContent='Could not start VR. Use a secure HTTPS page and compatible headset.';}
+};
+renderer.xr.addEventListener('sessionstart',()=>{handWorldPrevious[0]=null;handWorldPrevious[1]=null;velocity.set(0,0,0);gate.style.display='none';notice.textContent='VR active · Push your hands firmly against the floor or walls to move.';});
+renderer.xr.addEventListener('sessionend',()=>{handWorldPrevious[0]=null;handWorldPrevious[1]=null;gate.style.display='grid';});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+</script></body></html>
